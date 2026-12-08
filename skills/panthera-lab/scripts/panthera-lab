@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Panthera 训练与实机日志查询工具。"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import time
+
+PROBE = Path(__file__).resolve().with_name("lab_probe.py").read_bytes()
+HOSTS = ("4A100", "6A100", "jixiebi", "local")
+JOBS_ROOT = "~/Dual_Arm_Data_Collection/viewer/.viewer/jobs"
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "panthera-lab/config.json"
+
+
+def read_config():
+    try:
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError("配置应为 JSON 字典")
+    for key in ("runs", "numpy_python"):
+        entries = config.get(key, {})
+        if not isinstance(entries, dict) or any(not isinstance(value, str) or not value for value in entries.values()):
+            raise ValueError(f"{key} 应为名称到路径的映射")
+    requests = config.get("v5_requests")
+    if requests is not None and not isinstance(requests, str):
+        raise ValueError("v5_requests 应为归档路径")
+    return config
+
+
+try:
+    config = read_config()
+except (ValueError, OSError) as exc:
+    sys.exit(f"{CONFIG_PATH}：{exc}")
+
+RUNS = config.get("runs", {})
+V5_REQUESTS = config.get("v5_requests")
+PYTHON_NUMPY = config.get("numpy_python", {})
+
+
+def probe(host, action, *args):
+    python = "python3"
+    if action in ("labels", "target_hash"):
+        python = PYTHON_NUMPY.get(host, sys.executable if host == "local" else "python3")
+    command = [python, "-B", "-", json.dumps([action, args])]
+    routes = [[], ["-J", "jixiebi"]] if host == "6A100" else [[]]
+    if host == "4A100":
+        routes = [["-J", "jixiebi"], []]
+    for route in routes:
+        if host == "local":
+            call = command
+        else:
+            call = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                    *route, host, shlex.join(command)]
+        result = subprocess.run(call, input=PROBE, capture_output=True)
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+        if result.returncode != 255:
+            break
+    message = result.stderr.decode(errors="replace").strip() or f"exit {result.returncode}"
+    raise ValueError(f"{host}: {message}")
+
+
+def location(value):
+    host, sep, path = RUNS.get(value, value).partition(":")
+    if not sep or host not in HOSTS or not path:
+        aliases = f"。已配置别名 {', '.join(RUNS)}" if RUNS else ""
+        raise ValueError(f"实验路径请用 主机:/绝对路径{aliases}")
+    return host, path
+
+
+def run(value):
+    host, path = location(value)
+    return dict(host=host, **probe(host, "run", path))
+
+
+def trace(host, selector, refresh):
+    info = probe(host, "trace_info", selector)
+    signature = hashlib.sha256(PROBE + json.dumps([host, info["file"]]).encode()).hexdigest()
+    cache = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "panthera-lab"
+    path = cache / (signature + ".json")
+    if info["terminal"] and not refresh and path.exists():
+        try:
+            return dict(json.loads(path.read_text()), cached=True)
+        except (ValueError, OSError):
+            pass
+    result = probe(host, "trace", info["file"][0])
+    if (info["terminal"] and result["fingerprint"] == info["file"] and result["stable"]
+            and not result["partial_last_line"]):
+        try:
+            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with NamedTemporaryFile("w", dir=cache, delete=False) as f:
+                json.dump(result, f)
+            os.replace(f.name, path)
+        except OSError:
+            pass
+    return dict(result, cached=False)
+
+
+def compare(left, right):
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(run, (left, right))
+    same, different, unknown = [], {}, {}
+    for key in sorted(a["recipe"].keys() | b["recipe"].keys()):
+        values = [r["recipe"].get(key) for r in (a, b)]
+        if None in values:
+            unknown[key] = values
+        elif values[0] == values[1]:
+            same.append(key)
+        else:
+            different[key] = values
+    return dict(left=left, right=right, same=same, different=different, unknown=unknown,
+                left_recipe=a["recipe"], right_recipe=b["recipe"])
+
+
+def gpu_hosts(hosts, threshold, all_cards):
+    def query(host):
+        try:
+            rows = probe(host, "gpu")
+            if not all_cards:
+                rows = [r for r in rows if r["index"] < 4]
+            return dict(host=host, cards=rows, below=[r["index"] for r in rows if r["used_MiB"] < threshold])
+        except ValueError as exc:
+            return dict(host=host, error=str(exc))
+    with ThreadPoolExecutor(len(hosts)) as pool:
+        return list(pool.map(query, hosts))
+
+
+def command(args):
+    if args.cmd == "gpu":
+        return gpu_hosts(args.hosts or HOSTS[:2], args.below, args.all)
+    if args.cmd == "status":
+        while True:
+            result = run(args.run)
+            if args.at_step is None:
+                return result
+            last = result["last"] or {}
+            if last.get("step", -1) >= args.at_step:
+                return result
+            if result["phase"] != "running" or args.at_step > (last.get("total") or result["recipe"]["steps"] or float("inf")):
+                raise ValueError(f"{result['phase']}: 未达到目标 {args.at_step}，最近进度 {last}。日志 {result['log']}")
+            time.sleep(30)
+    if args.cmd == "compare":
+        return compare(args.left, args.right)
+    if args.cmd == "jobs":
+        return probe(args.host, "jobs", args.limit)
+    if args.cmd == "trace":
+        return trace(args.host, args.job, args.refresh)
+    archive = V5_REQUESTS if args.archive == "v5" else args.archive
+    if not archive:
+        raise ValueError(f"请传入请求归档路径，或在 {CONFIG_PATH} 中配置 v5_requests")
+    result = probe(args.host, "labels", archive, args.jobs_root)
+    if args.against:
+        host, path = location(args.against)
+        result["training_hash"] = probe(host, "target_hash", path)
+        result["matches_training_labels"] = result["training_hash"] == result["command_sha256"]
+    return result
+
+
+def short(value):
+    if value is None:
+        return "?"
+    if isinstance(value, str):
+        return value if len(value) < 74 else value[:71] + "…"
+    if isinstance(value, dict):
+        return ",".join(f"{k}={short(v)}" for k, v in value.items()) or "—"
+    return str(value)
+
+
+def display(args, r):
+    if args.json:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    elif args.cmd == "gpu":
+        for row in r:
+            if "error" in row:
+                print(row["error"], file=sys.stderr)
+                continue
+            cards = "  ".join(f"GPU{c['index']}={c['used_MiB']}MiB/{c['util_pct']}%" for c in row["cards"])
+            print(f"{row['host']}  {cards}  显存<{args.below}MiB: {row['below']}")
+    elif args.cmd == "status":
+        last, cfg = r["last"] or {}, r["recipe"]
+        print(f"{r['host']}  {r['phase']}  step={short(last.get('step'))}/{short(last.get('total',cfg['steps']))}  "
+              f"loss={short(last.get('loss'))}  卡数={short(cfg['world_size'])}  全局batch={short(cfg['global_batch'])}")
+        print("最近已保存权重", r["latest_weight"] or "未找到")
+        print("日志", r["log"])
+    elif args.cmd == "compare":
+        print(r["left"], "→", r["right"])
+        for k, (a, b) in r["different"].items():
+            print(f"不同 {k}: {short(a)} → {short(b)}")
+        print("相同", ", ".join(r["same"]) or "—")
+        for k, (a, b) in r["unknown"].items():
+            print(f"证据缺项 {k}: {short(a)} → {short(b)}")
+    elif args.cmd == "jobs":
+        for row in r:
+            print(row["job"], short(row["start_utc"]), short(row["checkpoint"]), f"{short(row['hz'])}Hz")
+    elif args.cmd == "trace":
+        print(f"{r['checkpoint_id']}  {r['rate_hz']}Hz  实测周期中位数={short(r['tick_ms'])}ms  "
+              f"右臂有运动命令/启动轮次={r['moving_right_arm']}/{r['running_generations']}")
+        print(f"RTC 合并={r['accepted']}  合并索引异常={r['merge_index_errors']}  "
+              f"响应前缀最大误差={short(r['max_prefix_error'])}  合并拒绝={short(r['merge_rejections'])}")
+        print(f"命令拒绝={r['command_rejections']}  关节={short(r['joints'])}  chunk索引={short(r['rejected_chunk_offsets'])}")
+        print(r["path"], "（缓存）" if r["cached"] else "")
+        if not r["stable"] or r["partial_last_line"]:
+            print("读取中日志有更新或末行未写完，此次结果为部分快照")
+    elif args.cmd == "labels":
+        print(f"逐帧对齐 {r['windows']} 个窗口 / {r['ticks']} 个动作  Base+修正最大误差={r['max_base_plus_residual_error']}")
+        print("有效人工修正去向", short(r["effective_human_ticks"]))
+        print("下发动作 SHA256", r["command_sha256"])
+        if "matches_training_labels" in r:
+            print("与训练归档逐字节一致", r["matches_training_labels"])
+
+
+def main():
+    epilog = "实验别名 " + ", ".join(RUNS) if RUNS else None
+    p = argparse.ArgumentParser(description=__doc__, epilog=epilog)
+    cmds = p.add_subparsers(dest="cmd", required=True)
+    for name, help_text in [
+        ("gpu", "查询显存与利用率"), ("status", "查询训练、退出回执和最新权重"),
+        ("compare", "对比两轮实验的配方记录"), ("jobs", "列出最近的实机 trace"),
+        ("trace", "汇总运动、RTC 合并与拒绝"), ("labels", "重建 V5 窗口的监督动作并统计漏选介入")]:
+        sub = cmds.add_parser(name, help=help_text)
+        sub.add_argument("--json", action="store_true", help="输出完整结构化结果")
+        if name in ("trace", "labels", "jobs"):
+            sub.add_argument("--host", choices=HOSTS, default="jixiebi")
+        if name == "gpu":
+            sub.add_argument("hosts", nargs="*", metavar="HOST")
+            sub.add_argument("--below", type=int, default=200)
+            sub.add_argument("--all", action="store_true", help="显示所有物理卡，默认显示 0–3")
+        elif name == "status":
+            sub.add_argument("run")
+            sub.add_argument("--at-step", type=int, help="每 30 秒查一次，只在达到所给日志步数时输出")
+        elif name == "compare":
+            sub.add_argument("left")
+            sub.add_argument("right")
+        elif name == "jobs":
+            sub.add_argument("-n", "--limit", type=int, default=5)
+        elif name == "trace":
+            sub.add_argument("job", help="job ID、唯一前缀或 trace 绝对路径")
+            sub.add_argument("--refresh", action="store_true")
+        elif name == "labels":
+            sub.add_argument("archive", help="pi05_v5_requests.npz 的路径，或 v5")
+            sub.add_argument("--jobs-root", default=JOBS_ROOT)
+            sub.add_argument("--against", help="核对含 dispatched_actions.npz 的训练目录或别名")
+    args = p.parse_args()
+    if args.cmd == "gpu" and (any(h not in HOSTS for h in args.hosts) or args.below < 0):
+        p.error(f"请选择 {', '.join(HOSTS)}，显存阈值应为非负整数")
+    if args.cmd == "jobs" and args.limit < 1:
+        p.error("-n 至少为 1")
+    if args.cmd == "status" and args.at_step is not None and args.at_step < 1:
+        p.error("--at-step 至少为 1")
+    try:
+        r = command(args)
+        display(args, r)
+        if args.cmd == "gpu" and any("error" in row for row in r):
+            return 1
+        if args.cmd == "labels" and (r.get("matches_training_labels") is False
+                                     or r["max_base_plus_residual_error"] > 1e-6):
+            return 1
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
